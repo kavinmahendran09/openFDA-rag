@@ -336,7 +336,3 @@ deactivate
 - Download filenames are path-validated before serving from `exports/`
 
 ---
-
-## License
-
-Add your license here if publishing the repo.
