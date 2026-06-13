@@ -1,0 +1,198 @@
+{
+  "$schema": "openFDA-rag Qdrant collection definition (reference for ingestion + retrieval)",
+  "version": "1.1.0",
+  "collection": {
+    "name": "drug_label_chunks",
+    "description": "Embedded chunks of SPL label sections. Each point is one label_chunks row. payload.label_id joins to PostgreSQL drug_labels.id (openFDA SPL id).",
+    "vectors": {
+      "size": 1536,
+      "distance": "Cosine",
+      "model": "text-embedding-3-small",
+      "comment": "Must match OpenAI embed_sync.py output (dimensions=1536)."
+    },
+    "optimizers": {
+      "default_segment_number": 2,
+      "indexing_threshold": 20000
+    },
+    "hnsw_config": {
+      "m": 16,
+      "ef_construct": 100
+    }
+  },
+  "point_id_strategy": {
+    "type": "uuid",
+    "source": "label_chunks.id",
+    "qdrant_point_id": "Same UUID as label_chunks.id (also embed custom_id and manifest custom_id / chunk_id).",
+    "comment": "Do NOT generate a new UUID at Qdrant ingest. Do NOT use openFDA drug_labels.id as point id — one label has many chunks, each with its own label_chunks.id."
+  },
+  "ingest_sources": {
+    "vectors_file": "data/processed/openai_embedding_vectors.jsonl",
+    "vectors_line_format": {
+      "custom_id": "label_chunks.id (UUID string)",
+      "model": "text-embedding-3-small",
+      "dimensions": 1536,
+      "embedding": "float[1536]"
+    },
+    "manifest_file": "data/processed/openai_embedding_batch_manifest.jsonl",
+    "join_key": "custom_id",
+    "ingest_script": "ingestion/qdrant_ingest.py",
+    "expected_point_count": 289502
+  },
+  "payload_schema": {
+    "label_id": {
+      "type": "keyword",
+      "required": true,
+      "description": "PostgreSQL drug_labels.id (openFDA SPL label UUID) — primary join for full metadata and section text."
+    },
+    "set_id": {
+      "type": "keyword",
+      "required": false,
+      "description": "Copy from drug_labels for display / DailyMed links."
+    },
+    "generic_name_norm": {
+      "type": "keyword",
+      "required": true,
+      "description": "Normalized generic name for scoped search and preflight grouping."
+    },
+    "generic_name": {
+      "type": "keyword",
+      "required": false,
+      "description": "Display generic name (first value from openfda)."
+    },
+    "brand_name": {
+      "type": "keyword",
+      "required": false,
+      "description": "Brand name for citations."
+    },
+    "manufacturer_name": {
+      "type": "keyword",
+      "required": true,
+      "description": "Manufacturer for this label — required for comparison tables and filters."
+    },
+    "section_name": {
+      "type": "keyword",
+      "required": true,
+      "description": "SPL section key, e.g. adverse_reactions, drug_interactions (embedding_sections whitelist)."
+    },
+    "chunk_index": {
+      "type": "integer",
+      "required": true,
+      "description": "0-based index of chunk within (label_id, section_name)."
+    },
+    "chunk_count": {
+      "type": "integer",
+      "required": true,
+      "description": "Total chunks for this label_id + section_name."
+    },
+    "effective_time": {
+      "type": "datetime",
+      "required": false,
+      "description": "Label effective date (ISO 8601 string in manifest)."
+    },
+    "has_boxed_warning": {
+      "type": "bool",
+      "required": false,
+      "description": "Denormalized from drug_labels for optional filter."
+    },
+    "char_start": {
+      "type": "integer",
+      "required": false,
+      "description": "Start offset in label_sections.content for this chunk slice."
+    },
+    "char_end": {
+      "type": "integer",
+      "required": false,
+      "description": "End offset in label_sections.content."
+    },
+    "text_preview": {
+      "type": "text",
+      "required": false,
+      "description": "First ~300 chars of chunk; full text in Postgres label_sections / label_chunks.content."
+    }
+  },
+  "payload_indexes": [
+    {
+      "field": "label_id",
+      "type": "keyword",
+      "comment": "Filter: search within specific label(s) after SQL preflight."
+    },
+    {
+      "field": "generic_name_norm",
+      "type": "keyword",
+      "comment": "Filter: scope vector search to one drug product."
+    },
+    {
+      "field": "manufacturer_name",
+      "type": "keyword",
+      "comment": "Filter: user asked for a specific manufacturer."
+    },
+    {
+      "field": "section_name",
+      "type": "keyword",
+      "comment": "Filter: classifier routed to a section (e.g. drug_interactions)."
+    },
+    {
+      "field": "has_boxed_warning",
+      "type": "bool"
+    },
+    {
+      "field": "effective_time",
+      "type": "datetime"
+    }
+  ],
+  "chunking_defaults": {
+    "max_chunk_chars": 6000,
+    "overlap_chars": 400,
+    "min_tail_chars": 200,
+    "approx_tokens_per_chunk": 1500,
+    "approx_overlap_tokens": 100,
+    "data_basis": "label_sections char_count median/p95 profiling for 8 embedding_sections",
+    "rule": "If section length <= max_chunk_chars: one chunk (full text). Else: sliding window with step (max_chunk_chars - overlap_chars); merge final tail if smaller than min_tail_chars.",
+    "comment": "Implemented in ingestion/vector_embeddings/chunking/build_label_chunks.py."
+  },
+  "query_patterns": {
+    "single_label_semantic": {
+      "description": "User named drug + manufacturer (or only one exists).",
+      "postgres": "Resolve label_id from drug_labels.",
+      "qdrant_filter": {
+        "must": [
+          { "key": "label_id", "match": { "value": "<label_id>" } },
+          { "key": "section_name", "match": { "value": "<section>" } }
+        ]
+      }
+    },
+    "multi_manufacturer_compare": {
+      "description": "Preflight manufacturer_count > 1; compare across manufacturers.",
+      "postgres": "SELECT id, manufacturer_name FROM drug_labels WHERE generic_name_norm = ?",
+      "qdrant_filter": {
+        "must": [
+          { "key": "generic_name_norm", "match": { "value": "<generic_name_norm>" } },
+          { "key": "section_name", "match": { "value": "<section>" } }
+        ],
+        "comment": "Retrieve top-k per manufacturer in application code; cap manufacturers (e.g. 10)."
+      }
+    },
+    "broad_discovery": {
+      "description": "Semantic search across many drugs; SQL narrows candidates first.",
+      "postgres": "SQL pre-filter → list of label_ids (or generic_name_norm list).",
+      "qdrant_filter": {
+        "must": [
+          { "key": "label_id", "match": { "any": ["<id1>", "<id2>"] } }
+        ],
+        "comment": "If result set > threshold, export from Postgres instead of sending all to LLM."
+      }
+    }
+  },
+  "postgres_sync": {
+    "join_key": "label_id",
+    "chunk_join_key": "label_chunks.id",
+    "postgres_tables": {
+      "chunks": "label_chunks",
+      "metadata": "drug_labels",
+      "full_section_text": "label_sections",
+      "preflight": "drug_products"
+    },
+    "after_embed_sync": "label_chunks.embedding_status set to embedded by embed_sync.py; trigger may set label_sections.is_embedded when all chunks for a section are embedded.",
+    "after_qdrant_ingest": "Verify counts; optional audit that all manifest custom_ids exist in collection."
+  }
+}
